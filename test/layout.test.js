@@ -275,6 +275,75 @@ test('lays out actors without use cases', () => {
   );
 });
 
+function segmentsIntersect(first, second) {
+  const orient = (a, b, c) =>
+    (c.y - a.y) * (b.x - a.x) - (b.y - a.y) * (c.x - a.x);
+  const firstA = orient(first.a, first.b, second.a);
+  const firstB = orient(first.a, first.b, second.b);
+  const secondA = orient(second.a, second.b, first.a);
+  const secondB = orient(second.a, second.b, first.b);
+  return firstA * firstB < 0 && secondA * secondB < 0;
+}
+
+test('orders stacks so actor–use case edges do not cross', () => {
+  const names = [
+    'UCB1', 'UCB2', 'UCB3', 'UCB4', 'UCB5',
+    'UCB6', 'UCB7', 'UCB8', 'UCB9',
+  ];
+  const nodes = [
+    actor('Gebruiker'),
+    actor('Beheerder'),
+    ...names.map((name) => useCase(name, 'Dashboard')),
+  ];
+  const relations = names
+    .filter((name) => name !== 'UCB4')
+    .map((name) => ({
+      id: `rel-${name}`,
+      source: 'actor-Gebruiker',
+      target: `uc-${name}`,
+      kind: 'association',
+    }));
+  relations.push({
+    id: 'rel-UCB4',
+    source: 'actor-Beheerder',
+    target: 'uc-UCB4',
+    kind: 'association',
+  });
+
+  const layout = layoutUseCaseDiagram(nodes, relations, {
+    layout: 'horizontal',
+    systems: [systemRecord('Dashboard', names.map((name) => `uc-${name}`))],
+  });
+
+  const byId = new Map(layout.nodes.map((node) => [node.id, node]));
+  const center = (node) => ({
+    x: node.x + node.width / 2,
+    y: node.y + node.height / 2,
+  });
+  const edges = relations.map((relation) => ({
+    source: relation.source,
+    target: relation.target,
+    a: center(byId.get(relation.source)),
+    b: center(byId.get(relation.target)),
+  }));
+
+  let crossings = 0;
+  for (let first = 0; first < edges.length; first += 1) {
+    for (let second = first + 1; second < edges.length; second += 1) {
+      if (
+        edges[first].source === edges[second].source ||
+        edges[first].target === edges[second].target
+      ) {
+        continue;
+      }
+      if (segmentsIntersect(edges[first], edges[second])) crossings += 1;
+    }
+  }
+
+  assert.equal(crossings, 0);
+  assertNoOverlaps(layout);
+});
+
 test('is deterministic', () => {
   const nodes = [
     actor('Customer'),

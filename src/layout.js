@@ -46,8 +46,11 @@ function offsetInStack(items, index, gap, axis) {
  *   form the last group.
  * - System frames wrap their group's bounding box.
  *
- * `relations` is accepted for signature compatibility; placement follows
- * the text order only. Every node needs `width` and `height`.
+ * The actor–use case associations are used to refine the order of the
+ * stacks so the connecting edges cross as little as possible. The refined
+ * order is only accepted when it actually reduces the number of crossings;
+ * otherwise the text order is kept. Without relations the text order is
+ * always kept. Every node needs `width` and `height`.
  */
 function layoutUseCaseDiagram(nodes, relations, options = {}) {
   if (nodes.length === 0) {
@@ -75,48 +78,201 @@ function layoutUseCaseDiagram(nodes, relations, options = {}) {
   const freeMembers = useCases.filter((useCase) => useCase.system === null);
   if (freeMembers.length > 0) groups.push({ system: null, members: freeMembers });
 
-  const zone = stackExtent(actors, ACTOR_GAP, cross, along);
-  let mainStack = 0;
-  let mainSize = 0;
-  for (const group of groups) {
-    const extent = stackExtent(group.members, NODE_GAP, cross, along);
-    mainStack = Math.max(mainStack, extent.stack);
-    mainSize += extent.size;
-  }
-  if (groups.length > 1) mainSize += (groups.length - 1) * GROUP_GAP;
+  // Actor–use case associations drive the crossing-minimizing ordering.
+  // Generalizations and actor-to-actor references are left out: they are
+  // routed inside the actor zone and do not take part in this bipartite
+  // ordering.
+  const associations = (relations ?? [])
+    .filter((relation) => relation && relation.kind === 'association')
+    .map((relation) => ({
+      source: nodeById.get(relation.source),
+      target: nodeById.get(relation.target),
+    }))
+    .filter(
+      (edge) =>
+        edge.source &&
+        edge.target &&
+        edge.source.kind === 'actor' &&
+        edge.target.kind === 'usecase',
+    );
 
-  const hasBoth = actors.length > 0 && groups.length > 0;
-  const totalStack = Math.max(mainStack, zone.stack);
-  const totalSize = mainSize + zone.size + (hasBoth ? ZONE_GAP : 0);
+  const place = () => {
+    const zone = stackExtent(actors, ACTOR_GAP, cross, along);
+    let mainStack = 0;
+    let mainSize = 0;
+    for (const group of groups) {
+      const extent = stackExtent(group.members, NODE_GAP, cross, along);
+      mainStack = Math.max(mainStack, extent.stack);
+      mainSize += extent.size;
+    }
+    if (groups.length > 1) mainSize += (groups.length - 1) * GROUP_GAP;
 
-  // The actor zone sits at the start of the main axis (left / top),
-  // centered along the cross axis.
-  const zoneOrigin = { x: 0, y: 0 };
-  zoneOrigin[along] = 0;
-  zoneOrigin[cross] = (totalStack - zone.stack) / 2;
+    const hasBoth = actors.length > 0 && groups.length > 0;
+    const totalStack = Math.max(mainStack, zone.stack);
 
-  const mainOrigin = { x: 0, y: 0 };
-  mainOrigin[along] = zone.size + (hasBoth ? ZONE_GAP : 0);
-  mainOrigin[cross] = (totalStack - mainStack) / 2;
+    // The actor zone sits at the start of the main axis (left / top),
+    // centered along the cross axis.
+    const zoneOrigin = { x: 0, y: 0 };
+    zoneOrigin[along] = 0;
+    zoneOrigin[cross] = (totalStack - zone.stack) / 2;
 
-  actors.forEach((actor, index) => {
-    actor[along] = zoneOrigin[along];
-    actor[cross] = zoneOrigin[cross] + offsetInStack(actors, index, ACTOR_GAP, cross);
-  });
+    const mainOrigin = { x: 0, y: 0 };
+    mainOrigin[along] = zone.size + (hasBoth ? ZONE_GAP : 0);
+    mainOrigin[cross] = (totalStack - mainStack) / 2;
 
-  let groupOffset = 0;
-  groups.forEach((group, index) => {
-    const extent = stackExtent(group.members, NODE_GAP, cross, along);
-    const memberStart =
-      mainOrigin[cross] + (mainStack - extent.stack) / 2;
-    group.members.forEach((member, memberIndex) => {
-      member[along] = mainOrigin[along] + groupOffset;
-      member[cross] =
-        memberStart + offsetInStack(group.members, memberIndex, NODE_GAP, cross);
+    actors.forEach((actor, index) => {
+      actor[along] = zoneOrigin[along];
+      actor[cross] = zoneOrigin[cross] + offsetInStack(actors, index, ACTOR_GAP, cross);
     });
-    groupOffset +=
-      extent.size + (index < groups.length - 1 ? GROUP_GAP : 0);
+
+    let groupOffset = 0;
+    groups.forEach((group, index) => {
+      const extent = stackExtent(group.members, NODE_GAP, cross, along);
+      const memberStart = mainOrigin[cross] + (mainStack - extent.stack) / 2;
+      group.members.forEach((member, memberIndex) => {
+        member[along] = mainOrigin[along] + groupOffset;
+        member[cross] =
+          memberStart + offsetInStack(group.members, memberIndex, NODE_GAP, cross);
+      });
+      groupOffset +=
+        extent.size + (index < groups.length - 1 ? GROUP_GAP : 0);
+    });
+  };
+
+  const crossCenter = (node) => node[cross] + node[SIZE[cross]] / 2;
+
+  /**
+   * Barycenter keys for the current positions: an actor is pulled towards
+   * the average cross position of its use cases and a use case towards the
+   * average cross position of its actors. Nodes without relations keep
+   * their current position, and ties keep the existing order.
+   */
+  const barycenterKeys = () => {
+    const actorSum = new Map();
+    const actorCount = new Map();
+    const useCaseSum = new Map();
+    const useCaseCount = new Map();
+
+    for (const { source, target } of associations) {
+      const sourceCenter = crossCenter(source);
+      const targetCenter = crossCenter(target);
+      actorSum.set(source.id, (actorSum.get(source.id) ?? 0) + targetCenter);
+      actorCount.set(source.id, (actorCount.get(source.id) ?? 0) + 1);
+      useCaseSum.set(target.id, (useCaseSum.get(target.id) ?? 0) + sourceCenter);
+      useCaseCount.set(target.id, (useCaseCount.get(target.id) ?? 0) + 1);
+    }
+
+    const keys = new Map();
+    for (const node of nodes) {
+      const sum = node.kind === 'actor' ? actorSum.get(node.id) : useCaseSum.get(node.id);
+      const count =
+        node.kind === 'actor' ? actorCount.get(node.id) : useCaseCount.get(node.id);
+      keys.set(node.id, count ? sum / count : crossCenter(node));
+    }
+    return keys;
+  };
+
+  const sortByKey = (items, keys) => {
+    const keyed = items.map((item, index) => ({
+      item,
+      index,
+      key: keys.get(item.id),
+    }));
+    keyed.sort((a, b) => a.key - b.key || a.index - b.index);
+    items.splice(0, items.length, ...keyed.map((entry) => entry.item));
+  };
+
+  const countCrossings = () => {
+    const center = (node) => ({
+      x: node.x + node.width / 2,
+      y: node.y + node.height / 2,
+    });
+    const orient = (a, b, c) =>
+      (c.y - a.y) * (b.x - a.x) - (b.y - a.y) * (c.x - a.x);
+    const intersects = (firstA, firstB, secondA, secondB) =>
+      orient(firstA, firstB, secondA) * orient(firstA, firstB, secondB) < 0 &&
+      orient(secondA, secondB, firstA) * orient(secondA, secondB, firstB) < 0;
+
+    const edges = associations.map(({ source, target }) => ({
+      sourceId: source.id,
+      targetId: target.id,
+      a: center(source),
+      b: center(target),
+    }));
+
+    let crossings = 0;
+    for (let first = 0; first < edges.length; first += 1) {
+      for (let second = first + 1; second < edges.length; second += 1) {
+        if (
+          edges[first].sourceId === edges[second].sourceId ||
+          edges[first].targetId === edges[second].targetId
+        ) {
+          continue;
+        }
+        if (intersects(edges[first].a, edges[first].b, edges[second].a, edges[second].b)) {
+          crossings += 1;
+        }
+      }
+    }
+    return crossings;
+  };
+
+  const snapshotOrder = () => ({
+    actors: [...actors],
+    groups: groups.map((group) => [...group.members]),
   });
+
+  const restoreOrder = (snapshot) => {
+    actors.splice(0, actors.length, ...snapshot.actors);
+    snapshot.groups.forEach((members, index) => {
+      groups[index].members.splice(
+        0,
+        groups[index].members.length,
+        ...members,
+      );
+    });
+  };
+
+  place();
+  let bestOrder = snapshotOrder();
+  let bestCrossings = countCrossings();
+
+  const MAX_OPTIMIZED_EDGES = 1000;
+
+  // Reorder one layer at a time, holding the other fixed: reordering both
+  // from the same snapshot makes the two layers swap ends every pass
+  // instead of settling. Only arrangements that reduce the crossing count
+  // are kept, and the best one wins; a diagram whose text order is already
+  // crossing-free therefore stays untouched. The pair check below is
+  // quadratic in the edge count, so very dense diagrams are left as-is.
+  if (
+    associations.length > 0 &&
+    associations.length <= MAX_OPTIMIZED_EDGES
+  ) {
+    for (
+      let pass = 0;
+      pass < 4 && bestCrossings > 0;
+      pass += 1
+    ) {
+      sortByKey(actors, barycenterKeys());
+      place();
+
+      const keys = barycenterKeys();
+      for (const group of groups) {
+        sortByKey(group.members, keys);
+      }
+      place();
+
+      const crossings = countCrossings();
+      if (crossings < bestCrossings) {
+        bestOrder = snapshotOrder();
+        bestCrossings = crossings;
+      }
+    }
+  }
+
+  restoreOrder(bestOrder);
+  place();
 
   // System frames wrap the members' bounding box.
   const boxes = (options.systems ?? []).map((system) => {
